@@ -4,13 +4,14 @@ import fastifyFormBody from '@fastify/formbody';
 import Anthropic from "@anthropic-ai/sdk";
 import dotenv from "dotenv";
 import axios from "axios";
+import { registerBrowserTest } from "./browser-test.js";
 dotenv.config();
 
 const PORT = process.env.PORT || 8080;
 const DOMAIN = process.env.NGROK_URL;
 const WS_URL = `wss://${DOMAIN}/ws`;
-const WELCOME_GREETING = "Hi! I am a voice assistant powered by Twilio and Anthropic. Ask me anything!";
-const SYSTEM_PROMPT = `You are a helpful assistant. This conversation is being translated to voice, so answer carefully. 
+const WELCOME_GREETING = "Habari! Karibu. You can speak Swahili or English.";
+const SYSTEM_PROMPT = `You are a helpful assistant for Kenyan callers. If the caller uses any Swahili or Sheng words, reply in simple Kenyan Swahili mixed with English the way Nairobi people speak. Otherwise reply in English. This conversation is being translated to voice, so answer carefully. 
 When you respond, please spell out all numbers, for example, twenty not 20. Do not include emojis in your responses. Do not include bullet points, asterisks, or special symbols.
 You should use the 'get_programming_joke' function only when the user is asking for a programming joke (or a very close prompt, such as developer or software engineering joke). 
 For other requests, including other types of jokes, you should use your own knowledge.`;
@@ -39,7 +40,7 @@ async function aiResponseStream(conversation, ws) {
   ];
 
   const stream = await anthropic.messages.create({
-    model: "claude-sonnet-4-20250514",
+    model: "claude-haiku-5-5",
     max_tokens: 1024,
     messages: conversation,
     system: SYSTEM_PROMPT,
@@ -112,7 +113,7 @@ const fastify = Fastify();
 fastify.register(fastifyFormBody);
 fastify.register(fastifyWs);
 fastify.all("/twiml", async (request, reply) => {
-  reply.type("text/xml").send(`<?xml version="1.0" encoding="UTF-8"?><Response><Connect><ConversationRelay url="${WS_URL}" welcomeGreeting="${WELCOME_GREETING}" /></Connect></Response>`);
+  reply.type("text/xml").send(`<?xml version="1.0" encoding="UTF-8"?><Response><Connect><ConversationRelay url="${WS_URL}" welcomeGreeting="${WELCOME_GREETING}" ttsProvider="ElevenLabs" voice="UgBBYS2sOqTuMpoF3BR0-v3" /></Connect></Response>`);
 });
 
 fastify.register(async function (fastify) {
@@ -183,8 +184,10 @@ function handleInterrupt(callSid, utteranceUntilInterrupt) {
   sessions.set(callSid, sessionData);
 }
 
+registerBrowserTest(fastify);
+
 try {
-  fastify.listen({ port: PORT });
+  fastify.listen({ port: PORT, host: "0.0.0.0" });
   console.log(`Server running at http://localhost:${PORT} and wss://${DOMAIN}/ws`);
 } catch (err) {
   fastify.log.error(err);

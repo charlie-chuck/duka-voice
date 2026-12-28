@@ -1,195 +1,106 @@
+// server.js: the Twilio side of Duka Voice.
+//
+// Flow of one call:
+//   1. A call comes in, so Twilio asks POST /twiml what to do.
+//   2. We reply "use Conversation Relay with this WebSocket, greeting and voice".
+//   3. Twilio opens the WebSocket /ws for the whole call. It turns the caller's
+//      speech into text and sends it to us; we send text back and Twilio speaks it.
+//   4. agent.js decides what to say (Claude plus the shop tools in shop.js).
+//
+// Based on Twilio's Anthropic Conversation Relay starter kit (MIT).
+
 import Fastify from "fastify";
 import fastifyWs from "@fastify/websocket";
-import fastifyFormBody from '@fastify/formbody';
+import fastifyFormBody from "@fastify/formbody";
 import Anthropic from "@anthropic-ai/sdk";
 import dotenv from "dotenv";
-import axios from "axios";
+import { runTurn, trimAfterInterrupt } from "./agent.js";
 import { registerBrowserTest } from "./browser-test.js";
 dotenv.config();
 
 const PORT = process.env.PORT || 8080;
-const DOMAIN = process.env.NGROK_URL;
+const DOMAIN = process.env.NGROK_URL; // our public address, e.g. voice.halisisoftworks.co.ke
 const WS_URL = `wss://${DOMAIN}/ws`;
-const WELCOME_GREETING = "Habari! Karibu. You can speak Swahili or English.";
-const SYSTEM_PROMPT = `You are a helpful assistant for Kenyan callers. If the caller uses any Swahili or Sheng words, reply in simple Kenyan Swahili mixed with English the way Nairobi people speak. Otherwise reply in English. This conversation is being translated to voice, so answer carefully. 
-When you respond, please spell out all numbers, for example, twenty not 20. Do not include emojis in your responses. Do not include bullet points, asterisks, or special symbols.
-You should use the 'get_programming_joke' function only when the user is asking for a programming joke (or a very close prompt, such as developer or software engineering joke). 
-For other requests, including other types of jokes, you should use your own knowledge.`;
 
-const sessions = new Map();
+// Spoken by Twilio the instant the call connects, before Claude is involved.
+const WELCOME_GREETING = "Habari! Karibu Mama Wanjiku's Duka. Ungependa nini leo?";
+// ElevenLabs voice. The "-v3" model can speak Swahili.
+const VOICE = process.env.ELEVENLABS_VOICE || "UgBBYS2sOqTuMpoF3BR0-v3";
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
-async function getJoke() {
-  const response = await axios.get("https://v2.jokeapi.dev/joke/Programming?safe-mode");
-  const data = response.data;
-  return data.type === "single" ? data.joke : `${data.setup} ... ${data.delivery}`;
-}
-
-async function aiResponseStream(conversation, ws) {
-  const tools = [
-    {
-      name: "get_programming_joke",
-      description: "Fetches a programming joke",
-      input_schema: {
-        type: "object",
-        properties: {},
-        required: []
-      }
-    }
-  ];
-
-  const stream = await anthropic.messages.create({
-    model: "claude-haiku-5-5",
-    max_tokens: 1024,
-    messages: conversation,
-    system: SYSTEM_PROMPT,
-    tools: tools,
-    stream: true,
-  });
-
-  const assistantSegments = [];
-  console.log("Received response chunks:");
-
-  for await (const chunk of stream) {
-    if (chunk.type === 'content_block_delta' && chunk.delta.type === 'text_delta') {
-      const content = chunk.delta.text;
-
-      console.log("Chunk:", content);
-      ws.send(JSON.stringify({
-        type: "text",
-        token: content,
-        last: false,
-      }));
-      assistantSegments.push(content);
-    }
-
-    // Check for tool use blocks
-    if (chunk.type === 'content_block_start' && chunk.content_block.type === 'tool_use') {
-      const toolCall = chunk.content_block;
-      if (toolCall.name === "get_programming_joke") {
-        const joke = await getJoke();
-
-        // Push tool use block
-        conversation.push({
-          role: "assistant",
-          content: [{
-            type: "tool_use",
-            id: toolCall.id,
-            name: toolCall.name,
-            input: toolCall.input
-          }]
-        });
-
-        // Push tool result as the next user message
-        conversation.push({
-          role: "user",
-          content: [{
-            type: "tool_result",
-            tool_use_id: toolCall.id,
-            content: joke
-          }]
-        });
-
-        ws.send(JSON.stringify({ type: "text", token: joke, last: true }));
-        assistantSegments.push(joke);
-        console.log("Fetched joke:", joke);
-      }
-    }
-  }
-
-  ws.send(JSON.stringify({
-    type: "text",
-    token: "",
-    last: true,
-  }));
-  console.log("Assistant response complete.");
-
-  const sessionData = sessions.get(ws.callSid);
-  sessionData.conversation.push({ role: "assistant", content: assistantSegments.join("") });
-}
+// One memory per live call, keyed by Twilio's Call SID: { conversation, order, queue }.
+const sessions = new Map();
 
 const fastify = Fastify();
 fastify.register(fastifyFormBody);
 fastify.register(fastifyWs);
+
+// 1) Twilio asks what to do with the call. We answer with TwiML (XML instructions).
 fastify.all("/twiml", async (request, reply) => {
-  reply.type("text/xml").send(`<?xml version="1.0" encoding="UTF-8"?><Response><Connect><ConversationRelay url="${WS_URL}" welcomeGreeting="${WELCOME_GREETING}" ttsProvider="ElevenLabs" voice="UgBBYS2sOqTuMpoF3BR0-v3" /></Connect></Response>`);
+  reply.type("text/xml").send(
+    `<?xml version="1.0" encoding="UTF-8"?><Response><Connect>` +
+    `<ConversationRelay url="${WS_URL}" welcomeGreeting="${WELCOME_GREETING}" ttsProvider="ElevenLabs" voice="${VOICE}" />` +
+    `</Connect></Response>`
+  );
 });
 
+// 2) The live WebSocket for the call.
 fastify.register(async function (fastify) {
-  fastify.get("/ws", { websocket: true }, (ws, req) => {
-    ws.on("message", async (data) => {
+  fastify.get("/ws", { websocket: true }, (ws) => {
+    // Sends words to Twilio to be spoken. last=true means "this reply is complete".
+    const speak = (token, last) => ws.send(JSON.stringify({ type: "text", token, last }));
+
+    ws.on("message", (data) => {
       const message = JSON.parse(data);
 
       switch (message.type) {
-        case "setup":
-          const callSid = message.callSid;
-          console.log("Setup for call:", callSid);
-          ws.callSid = callSid;
-          sessions.set(callSid, {conversation: []});
+        case "setup": // the call connected: start an empty memory
+          ws.callSid = message.callSid;
+          console.log("Setup for call:", ws.callSid);
+          sessions.set(ws.callSid, { conversation: [], order: [], queue: Promise.resolve() });
           break;
-        case "prompt":
-          console.log("Processing prompt:", message.voicePrompt);
-          const sessionData = sessions.get(ws.callSid);
-          sessionData.conversation.push({role: "user", content: message.voicePrompt});
 
-          aiResponseStream(sessionData.conversation, ws);
+        case "prompt": { // the caller finished speaking; voicePrompt is the transcript
+          const session = sessions.get(ws.callSid);
+          console.log("Caller said:", message.voicePrompt);
+          // Handle turns one at a time, in order, even if the caller speaks again mid-reply.
+          session.queue = session.queue.then(async () => {
+            session.conversation.push({ role: "user", content: message.voicePrompt });
+            try {
+              await runTurn(anthropic, session, speak);
+            } catch (err) {
+              console.error("Turn failed:", err.message);
+              speak("Samahani, kuna shida kidogo. Tafadhali rudia.", true); // "Sorry, a small problem. Please repeat."
+            }
+          });
           break;
-        case "interrupt":
-          console.log("Handling interruption; last utterance: ", message.utteranceUntilInterrupt);
-          handleInterrupt(ws.callSid, message.utteranceUntilInterrupt);
+        }
+
+        case "interrupt": // the caller talked over the agent
+          console.log("Interrupted after:", message.utteranceUntilInterrupt);
+          trimAfterInterrupt(sessions.get(ws.callSid), message.utteranceUntilInterrupt);
           break;
+
         default:
-          console.warn("Unknown message type received:", message.type);
-          break;
+          console.warn("Unknown message type:", message.type);
       }
     });
 
     ws.on("close", () => {
-      console.log("WebSocket connection closed");
+      console.log("Call ended:", ws.callSid);
       sessions.delete(ws.callSid);
     });
   });
 });
 
-function handleInterrupt(callSid, utteranceUntilInterrupt) {
-  const sessionData = sessions.get(callSid);
-  const conversation = sessionData.conversation;
-
-  let updatedConversation = [...conversation];
-
-  const interruptedIndex = updatedConversation.findLastIndex(
-    (message) =>
-      message.role === "assistant" &&
-      message.content.includes(utteranceUntilInterrupt)
-  );
-
-  if (interruptedIndex !== -1) {
-    const interruptedMessage = updatedConversation[interruptedIndex];
-    const interruptPosition = interruptedMessage.content.indexOf(utteranceUntilInterrupt);
-    const truncatedContent = interruptedMessage.content.substring(0, interruptPosition + utteranceUntilInterrupt.length);
-
-    updatedConversation[interruptedIndex] = {
-      ...interruptedMessage,
-      content: truncatedContent,
-    };
-
-    updatedConversation = updatedConversation.filter(
-      (message, index) =>
-        !(index > interruptedIndex && message.role === "assistant"),
-    );
-  }
-
-  sessionData.conversation = updatedConversation;
-  sessions.set(callSid, sessionData);
-}
-
+// 3) Browser test phone (/phone), cheaper than real calls for testing.
 registerBrowserTest(fastify);
 
-try {
-  fastify.listen({ port: PORT, host: "0.0.0.0" });
-  console.log(`Server running at http://localhost:${PORT} and wss://${DOMAIN}/ws`);
-} catch (err) {
-  fastify.log.error(err);
+// Listen on all interfaces so Caddy (in Docker) can reach us. ufw keeps 8080 closed to the internet.
+fastify.listen({ port: PORT, host: "0.0.0.0" }).then(() => {
+  console.log(`Server running at http://localhost:${PORT} and ${WS_URL}`);
+}).catch((err) => {
+  console.error(err);
   process.exit(1);
-}
+});

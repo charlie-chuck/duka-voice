@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync } from "node:fs";
 // shop.js: the shop's menu and the order "tools" Claude can use during a call.
 //
 // A tool is a normal JavaScript function plus a short description (name, what it
@@ -73,7 +74,15 @@ function summary(order) {
   return { lines, total_shillings: total };
 }
 
-let nextOrderNumber = 101; // simple counter for demo order numbers
+// Order numbers are saved in a small file, so they keep counting up after a restart.
+const ORDER_FILE = new URL("./order-number.txt", import.meta.url);
+let nextOrderNumber = 101;
+try { nextOrderNumber = Number(readFileSync(ORDER_FILE, "utf8")) || 101; } catch { /* first run: start at 101 */ }
+function takeOrderNumber() {
+  const n = nextOrderNumber++;
+  try { writeFileSync(ORDER_FILE, String(nextOrderNumber)); } catch (err) { console.error("Could not save order number:", err.message); }
+  return n;
+}
 
 // Runs one tool. "session" holds this call's order; "input" is what Claude sent.
 // Always returns a plain object, which we send back to Claude as the tool result.
@@ -102,7 +111,7 @@ export function runTool(name, input, session) {
   if (name === "confirm_order") {
     if (order.length === 0) return { error: "The order is empty." };
     if (session.confirmed) return { ok: true, already_confirmed: true, order_number: session.confirmed.order_number };
-    session.confirmed = { order_number: nextOrderNumber++, customer_name: input.customer_name || null, ...summary(order) };
+    session.confirmed = { order_number: takeOrderNumber(), customer_name: input.customer_name || null, ...summary(order) };
     console.log("ORDER CONFIRMED:", JSON.stringify(session.confirmed));
     // Week 2 next steps: start the M-Pesa payment and send the owner a summary here.
     return { ok: true, order_number: session.confirmed.order_number, total_shillings: session.confirmed.total_shillings };
